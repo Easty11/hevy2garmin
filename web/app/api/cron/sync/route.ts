@@ -24,6 +24,17 @@ export const runtime = "nodejs";
 
 const CAP = 50;
 
+/**
+ * Log a run that went wrong without throwing. The route still answers 200 for
+ * these, so without a line here nothing says which workout failed or why.
+ * Any run carrying an error message counts, `processing` included.
+ */
+function logProblemRun(r: SyncOneResult): void {
+  // Plain string for the same reason as the tally below.
+  const status = r.status as string;
+  if (status !== "error" && status !== "failed" && !r.error) return;
+  console.error(`[cron/sync] workout ${r.workout?.hevy_id ?? "unknown"} ${status}: ${r.error || "no message"}`);
+}
 
 export async function GET(request: Request) {
   const secret = process.env.CRON_SECRET;
@@ -81,10 +92,11 @@ export async function GET(request: Request) {
       // finished can wait for the watch to upload its own activity rather than
       // becoming a second copy of the same session.
       const r = await syncOneWorkout(sql, { dryRun: false, respectGrace: true });
-      if (r.status === "none") break;
       // A workout already handled in this run came back: it is still pending (deferred), so
       // nothing more will move until the next run (#723).
       if (repeatsEarlierRun(seen, r)) break;
+      logProblemRun(r);
+      if (r.status === "none") break;
       runs.push(r);
       // Only a hard error stops the run. One refused or unresolved workout must
       // not cancel the rest of the backlog, which is how the Python loop
@@ -93,6 +105,9 @@ export async function GET(request: Request) {
     }
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
+    // A scheduler such as wget drops the body of a 500, so the server log is the
+    // only place the reason survives.
+    console.error(`[cron/sync] stopped after ${runs.length} workout(s): ${error}`);
     return NextResponse.json({ ok: false, error, ran: runs.length }, { status: 500 });
   } finally {
     await lock.release();

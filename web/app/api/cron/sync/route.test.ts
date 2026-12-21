@@ -93,4 +93,37 @@ describe("GET /api/cron/sync", () => {
     expect(json.ran).toBe(3);
     expect(json.synced).toBe(2);
   });
+
+  it("logs the reason when a run throws, because a scheduler may drop the response body", async () => {
+    process.env.CRON_SECRET = "s3cret";
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    syncOneWorkout
+      .mockResolvedValueOnce({ status: "synced", workout: { hevy_id: "a" } })
+      .mockRejectedValueOnce(new Error("Login needs MFA / fresh SSO"));
+    const res = await GET(req({ authorization: "Bearer s3cret" }));
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ ok: false, error: "Login needs MFA / fresh SSO", ran: 1 });
+    expect(log).toHaveBeenCalledWith("[cron/sync] stopped after 1 workout(s): Login needs MFA / fresh SSO");
+    log.mockRestore();
+  });
+
+  it("logs each run that failed or carries an error message, and still answers 200", async () => {
+    process.env.CRON_SECRET = "s3cret";
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    syncOneWorkout
+      .mockResolvedValueOnce({ status: "synced", workout: { hevy_id: "a" }, error: null })
+      .mockResolvedValueOnce({ status: "failed", workout: { hevy_id: "b" }, error: "Garmin refused the import" })
+      .mockResolvedValueOnce({ status: "processing", workout: { hevy_id: "c" }, error: "upload not confirmed" })
+      .mockResolvedValueOnce({ status: "processing", workout: { hevy_id: "d" }, error: null })
+      .mockResolvedValueOnce({ status: "error", workout: null, error: null });
+    const res = await GET(req({ authorization: "Bearer s3cret" }));
+    expect(res.status).toBe(200);
+    expect((await res.json()).ran).toBe(5);
+    expect(log.mock.calls).toEqual([
+      ["[cron/sync] workout b failed: Garmin refused the import"],
+      ["[cron/sync] workout c processing: upload not confirmed"],
+      ["[cron/sync] workout unknown error: no message"],
+    ]);
+    log.mockRestore();
+  });
 });
