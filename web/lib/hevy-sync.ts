@@ -66,13 +66,73 @@ export async function fetchWorkoutCount(key?: string | null): Promise<number> {
   return client.getWorkoutCount();
 }
 
+export interface FetchWorkoutsOptions {
+  /**
+   * Stop paging once a whole page is older than this instant (the sync start
+   * date). Omit or null to walk every page.
+   */
+  stopBefore?: Date | null;
+}
+
 /**
- * READ-only: fetch the full paginated workout history from Hevy.
- * Thin passthrough to HevyClient.getAllWorkouts, which walks every page.
+ * READ-only: fetch the paginated workout history from Hevy.
+ *
+ * Without `stopBefore` this is a thin passthrough to HevyClient.getAllWorkouts,
+ * which walks every page. Hevy serves 10 workouts a page and the client pauses
+ * a second after each call, so a history of a few hundred workouts takes about
+ * a minute, on every dashboard view that lists candidates.
+ *
+ * With `stopBefore` (the user's sync start date) it stops at the first page
+ * whose workouts all started before that date: nothing further back can be a
+ * candidate, so a start date set last week costs one or two calls instead of
+ * the whole history. Callers still filter the result with withinSyncWindow, so
+ * the boundary page's older workouts are dropped there as before.
  */
-export async function fetchAllWorkouts(key?: string | null): Promise<HevyWorkout[]> {
+export async function fetchAllWorkouts(
+  key?: string | null,
+  options: FetchWorkoutsOptions = {},
+): Promise<HevyWorkout[]> {
   const client = await getHevyClient(key);
-  return withKeyStatus(async () => (await client.getAllWorkouts()) as HevyWorkout[]);
+  const stopBefore = options.stopBefore ?? null;
+  if (!stopBefore) {
+    return withKeyStatus(async () => (await client.getAllWorkouts()) as HevyWorkout[]);
+  }
+  return withKeyStatus(() => fetchUntil(client, stopBefore));
+}
+
+/** Pages Hevy newest-first and stops at the first page entirely before `stopBefore`. */
+async function fetchUntil(client: HevyClient, stopBefore: Date): Promise<HevyWorkout[]> {
+  const all: HevyWorkout[] = [];
+  for (let page = 1; ; page++) {
+    const d = await client.getWorkouts(page, 10);
+    const batch = (d.workouts ?? []) as HevyWorkout[];
+    all.push(...batch);
+    if (!batch.length || (d.page_count != null && page >= d.page_count)) break;
+    if (pageIsBefore(batch, stopBefore)) break;
+  }
+  return all;
+}
+
+/**
+ * True when every workout on the page started before `stopBefore` AND the page
+ * is newest-first, which is the order Hevy serves.
+ *
+ * Both conditions guard against hiding a candidate. A page in any other order
+ * says nothing about the pages after it, so paging continues and the result is
+ * the full history, exactly as without a start date. A workout with no readable
+ * start time also keeps paging going, matching withinSyncWindow, which keeps
+ * such workouts rather than silently dropping them.
+ */
+export function pageIsBefore(batch: readonly HevyWorkout[], stopBefore: Date): boolean {
+  const times: number[] = [];
+  for (const w of batch) {
+    const raw = (w as { start_time?: unknown }).start_time;
+    const t = typeof raw === "string" ? new Date(raw).getTime() : NaN;
+    if (Number.isNaN(t)) return false;
+    times.push(t);
+  }
+  for (let i = 1; i < times.length; i++) if (times[i] > times[i - 1]) return false;
+  return times.every((t) => t < stopBefore.getTime());
 }
 
 /**
@@ -108,9 +168,21 @@ async function withKeyStatus<T>(run: () => Promise<T>): Promise<T> {
 async function setHevyKeyStatus(status: "active" | "disconnected"): Promise<void> {
   try {
     const sql = getDb();
-    await sql`
+    // RETURNING, not the driver's row count: getDb() hands back a plain array,
+    // so a `count` property never survives to here.
+    const updated = await sql`
       UPDATE platform_credentials SET status = ${status} WHERE platform = 'hevy'
+      RETURNING platform
     `;
+    // A key from HEVY_API_KEY has no row to mark, so a rejected one would stay
+    // invisible. Write a row that holds only the status, never the key.
+    if (updated.length === 0 && process.env.HEVY_API_KEY?.trim()) {
+      await sql`
+        INSERT INTO platform_credentials (platform, auth_type, credentials, status)
+        VALUES ('hevy', 'api_key', '{}'::jsonb, ${status})
+        ON CONFLICT (platform) DO NOTHING
+      `;
+    }
   } catch {
     // No database, or no row yet. Either way the sync's own outcome stands.
   }
